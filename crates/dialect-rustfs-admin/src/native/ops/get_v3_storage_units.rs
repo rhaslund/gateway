@@ -129,7 +129,7 @@ impl AdminOperation for GetV3StorageUnits {
 /// This operation's row in the dialect's overlay, as a reviewer reads it.
 pub const OVERLAY_ROW: OverlayRow = OverlayRow {
     name: NAME,
-    precedence: 249,
+    precedence: 251,
     selector: "PathTemplate(\"/rustfs/admin/v3/storage-units\") ∧ Method(GET) ∨ PathTemplate(\"/minio/admin/v3/storage-units\") ∧ Method(GET)",
     action: "rustfs:ReadStorageUnits about caller",
     resource: ResourceShape::Service,

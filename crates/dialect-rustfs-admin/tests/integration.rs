@@ -52,6 +52,9 @@ mod extensions;
 #[path = "integration/metadata_listing.rs"]
 mod metadata_listing;
 
+#[path = "integration/scanner_controls.rs"]
+mod scanner_controls;
+
 #[path = "integration/sts_form.rs"]
 mod sts_form;
 

@@ -38,6 +38,8 @@ pub(super) const GET_ICEBERG_BUCKETS_BY_WAREHOUSE_SHADOWS: &[rustfs_gateway_core
 pub mod get_v3_bucket_etag_by_bucket;
 pub mod get_v3_pools_maintenance_status;
 pub mod get_v3_replication_legacy_metadata;
+pub mod get_v3_scanner_config;
+pub mod get_v3_scanner_progress;
 pub mod get_v3_site_replication_remove_v2_capabilities;
 pub mod get_v3_storage_units;
 pub mod get_v3_tier_by_tier_mutation;
@@ -76,6 +78,7 @@ pub mod post_v4_account_permissions;
 pub mod post_v4_heal_delete_residue_discard;
 pub mod post_v4_heal_mrf_cluster_responsibilities_actions;
 pub mod put_v3_bucket_etag_by_bucket;
+pub mod put_v3_scanner_config;
 pub mod put_v3_site_replication_peer_remove_v2;
 pub mod put_v3_site_replication_remove_v2;
 pub mod put_v3_storage_units;

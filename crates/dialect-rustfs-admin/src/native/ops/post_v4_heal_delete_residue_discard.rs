@@ -130,7 +130,7 @@ impl AdminOperation for PostV4HealDeleteResidueDiscard {
 /// This operation's row in the dialect's overlay, as a reviewer reads it.
 pub const OVERLAY_ROW: OverlayRow = OverlayRow {
     name: NAME,
-    precedence: 411,
+    precedence: 413,
     selector: "PathTemplate(\"/rustfs/admin/v4/heal/delete-residue/discard\") ∧ Method(POST) ∨ PathTemplate(\"/minio/admin/v4/heal/delete-residue/discard\") ∧ Method(POST)",
     action: "admin:Heal",
     resource: ResourceShape::Service,

@@ -116,8 +116,10 @@ fn the_committed_dialect_is_what_the_inventory_generates() {
     assert_eq!(drift(&root, &files), Vec::<String>::new());
     let native_dir = std::path::Path::new(super::OUTPUT).join("native");
     let native = files.keys().filter(|path| path.starts_with(&native_dir)).count();
-    assert_eq!(native, 42);
     for op in [
+        "get_v3_scanner_config.rs",
+        "get_v3_scanner_progress.rs",
+        "put_v3_scanner_config.rs",
         "get_v3_storage_units.rs",
         "put_v3_storage_units.rs",
         "get_v3_tier_by_tier_mutation.rs",
@@ -129,7 +131,7 @@ fn the_committed_dialect_is_what_the_inventory_generates() {
     ] {
         assert!(files.contains_key(&native_dir.join("ops").join(op)), "missing native operation {op}");
     }
-    assert_eq!(files.len() - native, 354, "legacy dialect, STS and extension outputs are unchanged");
+    assert_eq!((native, files.len() - native), (45, 354), "native/legacy file counts");
 }
 
 /// Extra files in the legacy and native output directories are drift.

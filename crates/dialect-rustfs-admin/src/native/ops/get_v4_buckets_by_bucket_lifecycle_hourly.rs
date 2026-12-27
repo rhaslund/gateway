@@ -141,7 +141,7 @@ impl AdminOperation for GetV4BucketsByBucketLifecycleHourly {
 /// This operation's row in the dialect's overlay, as a reviewer reads it.
 pub const OVERLAY_ROW: OverlayRow = OverlayRow {
     name: NAME,
-    precedence: 268,
+    precedence: 270,
     selector: "PathTemplate(\"/rustfs/admin/v4/buckets/{+bucket}/lifecycle/hourly\") ∧ Method(GET) ∨ PathTemplate(\"/minio/admin/v4/buckets/{+bucket}/lifecycle/hourly\") ∧ Method(GET) ⇒ BucketParam(\"bucket\")",
     action: "s3:GetLifecycleConfiguration",
     resource: ResourceShape::Bucket,
