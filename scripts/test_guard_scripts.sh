@@ -12852,6 +12852,118 @@ expect_fail check_generated_dto_packaged.sh \
     mut_generated_include_through_nested_macros \
     'crates/http/src/query_view.rs: include! on line'
 
+# Comments are Rust whitespace between `include`, `!`, and the delimiter. They are read as such
+# rather than mistaken for prose or left unread.
+mut_generated_include_comment_before_bang() {
+    rewrite_subresource_include 'include /* why */ !("../../../generated/subresource_bits.rs");'
+}
+expect_fail check_generated_dto_packaged.sh \
+    'an escaping include! with a comment between include and !' \
+    mut_generated_include_comment_before_bang \
+    'crates/http/src/query_view.rs: include!("../../../generated/subresource_bits.rs") resolves to generated/subresource_bits.rs, outside the crate directory crates/http'
+
+mut_generated_include_line_comment_before_bang() {
+    rewrite_subresource_include 'include // why\n!("../../../generated/subresource_bits.rs");'
+}
+expect_fail check_generated_dto_packaged.sh \
+    'an escaping include! with a line comment between include and !' \
+    mut_generated_include_line_comment_before_bang \
+    'crates/http/src/query_view.rs: include!("../../../generated/subresource_bits.rs") resolves to generated/subresource_bits.rs, outside the crate directory crates/http'
+
+mut_generated_include_comment_after_bang() {
+    rewrite_subresource_include 'include! /* why */ ("../../../generated/subresource_bits.rs");'
+}
+expect_fail check_generated_dto_packaged.sh \
+    'an escaping include! with a comment between ! and the delimiter' \
+    mut_generated_include_comment_after_bang \
+    'crates/http/src/query_view.rs: include!("../../../generated/subresource_bits.rs") resolves to generated/subresource_bits.rs, outside the crate directory crates/http'
+
+mut_generated_include_line_comment_after_bang() {
+    rewrite_subresource_include 'include! // why\n("../../../generated/subresource_bits.rs");'
+}
+expect_fail check_generated_dto_packaged.sh \
+    'an escaping include! with a line comment between ! and the delimiter' \
+    mut_generated_include_line_comment_after_bang \
+    'crates/http/src/query_view.rs: include!("../../../generated/subresource_bits.rs") resolves to generated/subresource_bits.rs, outside the crate directory crates/http'
+
+mut_generated_include_with_commented_tokens_stays_crate_local() {
+    rewrite_subresource_include 'include /* one */ ! // two\n( "../generated/subresource_bits.rs" );'
+}
+expect_guard_pass check_generated_dto_packaged.sh \
+    'include! with comments between its tokens and a crate-local path' \
+    mut_generated_include_with_commented_tokens_stays_crate_local
+
+mut_wrapped_doc_comment_ending_include_bang() {
+    python3 - <<'PYEOF'
+from pathlib import Path
+path = Path("crates/http/src/query_view.rs")
+path.write_text(path.read_text() + "\n/// The wrapper ends in include!\n/// and the next line is prose.\n")
+PYEOF
+}
+expect_guard_pass check_generated_dto_packaged.sh \
+    'a wrapped doc comment whose line ends in include!' \
+    mut_wrapped_doc_comment_ending_include_bang
+
+# An inline module's own #[path] is the base its children resolve under, with or without an inner
+# #[path]. An absolute base must fail before normalisation turns it into a crate-local string.
+mut_inline_path_absolute_base() {
+    python3 - <<'PYEOF'
+from pathlib import Path
+path = Path("crates/types/src/compat.rs")
+text = path.read_text()
+old = '#[path = "compat/seam"]'
+if text.count(old) != 3:
+    raise SystemExit("the three seam revisions must mount the inline module")
+path.write_text(text.replace(old, '#[path = "/tmp/outside"]', 1))
+PYEOF
+}
+expect_fail check_generated_dto_packaged.sh \
+    'an inline module whose own #[path] is absolute' \
+    mut_inline_path_absolute_base \
+    'crates/types/src/compat.rs: #[path = "/tmp/outside"] is an absolute path, outside the crate directory crates/types'
+
+# A `..` after another segment may climb out of the crate through a symlink mount even though
+# lexical normalisation keeps the result inside the crate.
+mut_generated_include_parent_climb() {
+    rewrite_subresource_include 'include!("../generated/../subresource_bits.rs");'
+}
+expect_fail check_generated_dto_packaged.sh \
+    'an include! climbing back out of a symlink mount with ..' \
+    mut_generated_include_parent_climb \
+    'crates/http/src/query_view.rs: include!("../generated/../subresource_bits.rs") contains ".." after a path segment'
+
+mut_generated_path_parent_climb() {
+    python3 - <<'PYEOF'
+from pathlib import Path
+path = Path("crates/types/src/lib.rs")
+text = path.read_text()
+old = '#[path = "../generated/ops/mod.rs"]'
+if text.count(old) != 1:
+    raise SystemExit("the generated ops mount must be unique")
+path.write_text(text.replace(old, '#[path = "../generated/./ops/../mod.rs"]'))
+PYEOF
+}
+expect_fail check_generated_dto_packaged.sh \
+    'a #[path] climbing back out of a symlink mount with ..' \
+    mut_generated_path_parent_climb \
+    'crates/types/src/lib.rs: #[path = "../generated/./ops/../mod.rs"] contains ".." after a path segment'
+
+mut_generated_path_raw_string() {
+    python3 - <<'PYEOF'
+from pathlib import Path
+path = Path("crates/types/src/lib.rs")
+text = path.read_text()
+old = '#[path = "../generated/ops/mod.rs"]'
+if text.count(old) != 1:
+    raise SystemExit("the generated ops mount must be unique")
+path.write_text(text.replace(old, '#[path = r"../../../generated/dto/ops/mod.rs"]'))
+PYEOF
+}
+expect_fail check_generated_dto_packaged.sh \
+    'a #[path] written as a raw string the scanner cannot resolve' \
+    mut_generated_path_raw_string \
+    'crates/types/src/lib.rs: #[path] on line'
+
 # rustc takes an absolute path as it stands; joined to the source directory it looked crate-local.
 mut_generated_include_by_absolute_path() {
     rewrite_subresource_include 'include!("/tmp/subresource_bits.rs");'

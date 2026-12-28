@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory(prefix="gateway-dto-scan-") as directory:
     repo = base / "repo"
     source = repo / "crates/types/src/lib.rs"
     source.parent.mkdir(parents=True)
-    source.write_text('#[path = "../generated/./ops/../lib.rs"]\nmod dto;\n')
+    source.write_text('#[path = "../generated/./lib.rs"]\nmod dto;\n')
     mount = repo / "crates/types/generated"
     mount.symlink_to("../../generated/dto")
     (repo / "generated/dto").mkdir(parents=True)
@@ -71,7 +71,11 @@ with tempfile.TemporaryDirectory(prefix="gateway-dto-scan-") as directory:
         ('include!{"../../../outside.rs"}', outside),
         # An argument the scanner cannot resolve fails; it never passes unread.
         ('include!(\n    // why\n    "../../../outside.rs"\n);', unreadable),
-        ('include! // why\n("../../../outside.rs");', unreadable),
+        ('include! /* why */ ("../../../outside.rs");', outside),
+        ('include! // why\n("../../../outside.rs");', outside),
+        # Comments are whitespace between `include`, `!`, and the delimiter.
+        ('include /* why */ !("../../../outside.rs");', outside),
+        ('include // why\n!("../../../outside.rs");', outside),
         ('include!(r"../../../outside.rs");', unreadable),
         ('include!(r#"../../../outside.rs"#);', unreadable),
         ('include!("../../..\\u{2f}outside.rs");', unreadable),
@@ -83,12 +87,52 @@ with tempfile.TemporaryDirectory(prefix="gateway-dto-scan-") as directory:
         check(diagnostic)
     source.write_text('#[path = "/tmp/outside.rs"]\nmod dto;\n')
     check('crates/types/src/lib.rs: #[path = "/tmp/outside.rs"] is an absolute path')
+    # Rustc accepts whitespace around the attribute's tokens; the scanner reads those spellings.
+    for spelling in (
+        '# [path = "../../../outside.rs"]',
+        '#[ path = "../../../outside.rs"]',
+        '#[path = "../../../outside.rs" ]',
+    ):
+        source.write_text(spelling + '\nmod dto;\n')
+        check('crates/types/src/lib.rs: #[path = "../../../outside.rs"] resolves to outside.rs')
+    # Forms the scanner cannot resolve fail closed instead of passing unread.
+    unresolvable_path = 'crates/types/src/lib.rs: #[path] on line 1 cannot be resolved by this guard'
+    for spelling in (
+        '#[path =\n    "../../../outside.rs"]',
+        '#[path = r"../../../outside.rs"]',
+        '#[path = r#"../../../outside.rs"#]',
+        '#[path = "..\\u{2f}..\\u{2f}outside.rs"]',
+        '#[path /* why */ = "../../../outside.rs"]',
+    ):
+        source.write_text(spelling + '\nmod dto;\n')
+        check(unresolvable_path)
+    source.write_text('#[path = "../generated/./lib.rs" ]\nmod dto;\n')
+    check()
+    # A `..` after a segment can climb out of a symlink mount without leaving the crate lexically.
+    parent_climb = 'crates/types/src/lib.rs: #[path = "../generated/./ops/../lib.rs"] contains ".." after a path segment'
+    source.write_text('#[path = "../generated/./ops/../lib.rs"]\nmod dto;\n')
+    check(parent_climb)
+    source.write_text('include!("../generated/../error_status.rs");\n')
+    check('crates/types/src/lib.rs: include!("../generated/../error_status.rs") contains ".." after a path segment')
+    # An inline module's own `#[path]` names the directory its children resolve under, with or
+    # without an inner `#[path]`.
+    for spelling in (
+        '#[path = "/tmp/outside"]\nmod inline {\n    #[path = "secret.rs"]\n    mod inner;\n}\n',
+        '#[path = "/tmp/outside"]\nmod inline {\n    mod child;\n}\n',
+    ):
+        source.write_text(spelling)
+        check('crates/types/src/lib.rs: #[path = "/tmp/outside"] is an absolute path')
+    source.write_text('#[path = "../../../outside"]\nmod inline {\n    mod child;\n}\n')
+    check('crates/types/src/lib.rs: #[path = "../../../outside"] resolves to outside, outside the crate directory crates/types')
     # Not invocations: the name in prose, a longer macro name, a comparison, and the sibling
     # macro this guard does not read.
     source.write_text(valid + '// `include!` reads a file; include! is a macro.\n'
                       'my_include!("../../../outside.rs");\n'
                       'fn differs(include: bool, other: bool) -> bool { include != other }\n'
                       'const TEXT: &str = include_str!("../../../outside.txt");\n')
+    check()
+    # A wrapped doc comment that happens to end in `include!` is prose, not an invocation.
+    source.write_text('/// Docs ending in include!\n/// More docs.\n' + valid)
     check()
     # A crate-local include reaches the mount check through any spelling.
     for spelling in ('include!("../generated-root/table.rs");',

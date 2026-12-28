@@ -8,7 +8,10 @@ set -euo pipefail
 #   Three things:
 #
 #     1. No `#[path = "..."]` and no `include!("...")` under `crates/*/src/**`
-#        resolves to a location outside its own crate directory.
+#        resolves to a location outside its own crate directory. An absolute
+#        path, a `..` after another path segment (which can climb out of a
+#        symlink mount lexically), and a path spelling this text scanner cannot
+#        resolve all fail.
 #     2. `crates/types/generated` is a symlink, and it resolves to the
 #        top-level `generated/dto`.
 #     3. A crate-local `generated` or `generated-*` directory that an
@@ -42,18 +45,22 @@ set -euo pipefail
 #   check 3 guards every such link.
 #
 #   `include!` is read from the text, with no parser, so the scanner takes
-#   every spelling rustc accepts: any spacing or line break between `include`,
-#   `!` and the delimiter, and any of the three delimiters. The argument has
-#   to be one plain string literal directly after the delimiter. An argument
-#   the scanner cannot resolve — a comment before the literal, a raw string,
-#   an escape, a nested macro such as `concat!` — FAILS: letting it pass
-#   unread would be a check that cannot fail. An absolute path fails too, in
-#   `include!` and in `#[path]`. Like a `#[path]`, an `include!` in a comment
-#   is read where it stands. Names are not resolved and macros are not
-#   expanded: an `include!` behind a renamed import, or produced by another
-#   crate's macro, is not seen. `include_str!` and `include_bytes!` are not
-#   read: each one that leaves its crate today is test data, and a test target
-#   is not compiled for a dependent.
+#   every spelling rustc accepts: any spacing, comment, or line break between
+#   `include`, `!` and the delimiter, and any of the three delimiters. The
+#   argument has to be one plain string literal directly after the delimiter.
+#   An argument the scanner cannot resolve — a comment before the literal, a
+#   raw string, an escape, a nested macro such as `concat!` — FAILS: letting
+#   it pass unread would be a check that cannot fail. `#[path]` is read from
+#   the text too: whitespace around its tokens is accepted, but a raw or
+#   escaped string, a comment inside the attribute, or a line break before the
+#   literal fails closed for the same reason. An absolute path fails in both,
+#   and so does a `..` after another path segment: lexical normalisation cannot
+#   tell which segment is a symlink mount. Like a `#[path]`, an `include!` in a
+#   comment is read where it stands. Names are not resolved and macros are not
+#   expanded: an `include!` behind a renamed import, a `#[path]` injected by
+#   `cfg_attr`, or an invocation produced by another crate's macro is not seen.
+#   `include_str!` and `include_bytes!` are not read: each one that leaves its
+#   crate today is test data, and a test target is not compiled for a dependent.
 #
 #   A plain directory in place of the symlink is a FAILURE, not an improvement:
 #   it is a duplicate of generated output that `cargo xtask spec verify` does
@@ -86,9 +93,11 @@ GENERATED_ROOT="generated"
 status=0
 
 # Lexical path normalisation: resolve `.` and `..` textually, without touching
-# the filesystem. Textual is the correct model here — it is what rustc does to
-# a `#[path]`, and it is what stays true inside an extracted tarball where the
-# symlink has already been replaced by a real directory.
+# the filesystem. Textual is the correct model here for leading `..` segments —
+# it is what stays true inside an extracted tarball where the symlink has
+# already been replaced by a real directory. A `..` after another segment is
+# rejected by has_internal_parent before this runs, because it can cross a
+# symlink while collapsing to a crate-local path.
 #
 # Written against bash 3.2, which is what macOS ships: no negative array
 # subscripts, and `set -u` makes empty-array expansion an error. A string
@@ -114,6 +123,24 @@ normalize() {
     printf '%s' "$out"
 }
 
+# A `..` after another path segment cannot be checked by lexical normalisation: the segment it
+# climbs out of may be a symlink mount, so rustc can leave the crate while the text still reads as
+# crate-local. Reject that spelling instead of trying to model which directories are links.
+has_internal_parent() {
+    local path="$1" part seen=0
+    local IFS='/'
+    for part in $path; do
+        case "$part" in
+            '' | '.') continue ;;
+            '..')
+                if [[ "$seen" -eq 1 ]]; then return 0; fi
+                ;;
+            *) seen=1 ;;
+        esac
+    done
+    return 1
+}
+
 # -----------------------------------------------------------------------------
 # 1. No `#[path]` and no `include!` escapes its own crate directory.
 # -----------------------------------------------------------------------------
@@ -124,35 +151,41 @@ while IFS= read -r source; do
 done < <(git ls-files -- 'crates/*/src/*.rs' 'crates/*/src/**/*.rs' 2>/dev/null || true)
 
 path_candidates() {
-    # The exact awk expression below requires this literal prefix, including in comment decoys.
+    # Whitespace is legal between `#`, `[`, and `path`, and a line break may split the attribute.
     # Do not invoke grep with no operands: that would wait on stdin for an empty source census.
     if [[ "${#sources[@]}" -gt 0 ]]; then
-        grep -lF -- '#[path' "${sources[@]}" || true
+        grep -lE -- '#[[:space:]]*\[[[:space:]]*path|\[[[:space:]]*path[[:space:]]*=' "${sources[@]}" || true
     fi
 }
 
-# Every `#[path = "..."]` in a source, one per line as `target<TAB>base`, where `base` is the
-# directory rustc resolves the target from, relative to the source's own directory: empty at the
-# top level; inside an inline module, the directory that module's own `#[path]` names, else its
-# name under the enclosing one (under the file's stem in a non-mod-rs file). An attribute no
-# module declaration consumes — a comment decoy — is reported where it stands, as before.
+# Every `#[path = "..."]` in a source, one per line as `kind<TAB>target<TAB>base<TAB>line`,
+# where `base` is the directory rustc resolves the target from, relative to the source's own
+# directory: empty at the top level; inside an inline module, the directory that module's own
+# `#[path]` names, else its name under the enclosing one (under the file's stem in a non-mod-rs
+# file). An inline module's own `#[path]` is emitted too, since it is the base for its children.
+# An attribute no module declaration consumes — a comment decoy — is reported where it stands,
+# as before. `unreadable` records a path attribute spelling this scanner will not resolve.
 path_targets() {
     local source="$1" stem
     stem="${source##*/}"
     stem="${stem%.rs}"
     case "$stem" in mod | lib | main) stem="" ;; esac
     awk -v stem="$stem" '
-        function join(a, b) { return a == "" ? b : a "/" b }
-        function emit(target) { print target "\t" (top > 0 ? dir[top] : "") }
+        function join(a, b) { return substr(b, 1, 1) == "/" ? b : (a == "" ? b : a "/" b) }
+        function emit(target) { print "path\t" target "\t" (top > 0 ? dir[top] : "") "\t" }
         BEGIN { top = 0; depth = 0; pending = "" }
         {
             line = $0
-            if (match(line, /#\[path[[:space:]]*=[[:space:]]*"[^"]*"\]/)) {
+            if (match(line, /#[[:space:]]*\[[[:space:]]*path[[:space:]]*=[[:space:]]*"[^"\\]*"[[:space:]]*\]/)) {
                 attr = substr(line, RSTART, RLENGTH)
-                sub(/^#\[path[[:space:]]*=[[:space:]]*"/, "", attr)
-                sub(/"\]$/, "", attr)
+                sub(/^#[[:space:]]*\[[[:space:]]*path[[:space:]]*=[[:space:]]*"/, "", attr)
+                sub(/"[[:space:]]*\]$/, "", attr)
                 if (pending != "") emit(pending)
                 pending = attr
+            } else if (match(line, /#[[:space:]]*\[[[:space:]]*path[[:space:]]*(=|\/|$)/)) {
+                # A raw or escaped literal, a line break, or comments inside the attribute: the
+                # scanner will not guess which path rustc reads, so fail closed.
+                print "unreadable\t-\t-\t" NR
             }
             if (match(line, /(^|[^A-Za-z0-9_])mod[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*[{;]/)) {
                 decl = substr(line, RSTART, RLENGTH)
@@ -160,6 +193,7 @@ path_targets() {
                 sub(/[[:space:]]*[{;]$/, "", decl)
                 sub(/^.*mod[[:space:]]+/, "", decl)
                 if (inline) {
+                    if (pending != "") emit(pending)
                     outer_for_path = (top > 0 ? dir[top] : "")
                     outer_for_name = (top > 0 ? dir[top] : stem)
                     top++
@@ -185,12 +219,34 @@ while IFS= read -r source; do
     # Git emits relative crate/src paths containing a slash, with no trailing slash.
     source_dir="${source%/*}"
 
-    while IFS=$'\t' read -r target base; do
+    while IFS=$'\t' read -r kind target base line; do
+        [[ -n "$kind" ]] || continue
+        if [[ "$kind" == unreadable ]]; then
+            printf '%s: #[path] on line %s cannot be resolved by this guard; write its path as one plain string literal\n' \
+                "$source" "$line" >&2
+            status=1
+            continue
+        fi
         [[ -n "$target" ]] || continue
         # rustc takes an absolute path as it stands; joined below, it would look crate-local.
-        if [[ "$target" == /* ]]; then
+        # An inline module's `#[path]` is the base for its children's targets, so check both.
+        if [[ "$target" == /* || "$base" == /* ]]; then
+            absolute_path="$target"
+            [[ "$target" == /* ]] || absolute_path="$base"
             printf '%s: #[path = "%s"] is an absolute path, outside the crate directory %s\n' \
-                "$source" "$target" "$crate_dir" >&2
+                "$source" "$absolute_path" "$crate_dir" >&2
+            status=1
+            continue
+        fi
+        climbing_path=""
+        if has_internal_parent "$target"; then
+            climbing_path="$target"
+        elif has_internal_parent "$base"; then
+            climbing_path="$base"
+        fi
+        if [[ -n "$climbing_path" ]]; then
+            printf '%s: #[path = "%s"] contains ".." after a path segment; the guard does not follow a parent climb across a symlink mount\n' \
+                "$source" "$climbing_path" >&2
             status=1
             continue
         fi
@@ -210,18 +266,41 @@ done < <(path_candidates)
 # invocation whose argument cannot be resolved here, and has no target.
 #
 # A source is matched as one text, not line by line: `include`, `!`, the delimiter and the
-# literal may each stand on a line of their own. grep keeps every source in which `include` is
-# followed, after optional blanks, by `!` or by the end of its line, which is how every spelling
-# the awk expression matches begins. One awk reads the names grep prints, so grep is never run
+# literal may each stand on a line of their own, with comments between tokens. grep keeps every
+# source containing the `include` identifier; the awk expression skips trivia and filters longer
+# names and non-invocation uses. One awk reads the names grep prints, so grep is never run
 # without operands and awk never waits on a terminal.
 include_findings() {
     if [[ "${#sources[@]}" -gt 0 ]]; then
-        { grep -lE -- 'include[[:space:]]*(!|$)' "${sources[@]}" || true; } | awk '
+        { grep -lE -- 'include([^A-Za-z0-9_]|$)' "${sources[@]}" || true; } | awk '
             # Drops the first `count` characters of the text and keeps the line number current.
             function take(count,    head) {
                 head = substr(text, 1, count)
                 line += gsub(/\n/, "", head)
                 text = substr(text, count + 1)
+            }
+            # Consumes whitespace and comments, which rustc treats as trivia between tokens.
+            function skip_trivia(    at, depth) {
+                while (length(text) > 0) {
+                    if (match(text, /^[[:space:]]+/)) { take(RLENGTH); continue }
+                    if (substr(text, 1, 2) == "//") {
+                        at = index(text, "\n")
+                        take(at == 0 ? length(text) : at)
+                        continue
+                    }
+                    if (substr(text, 1, 2) == "/*") {
+                        take(2)
+                        depth = 1
+                        while (depth > 0 && length(text) > 0) {
+                            if (substr(text, 1, 2) == "/*") { take(2); depth++ }
+                            else if (substr(text, 1, 2) == "*/") { take(2); depth-- }
+                            else if (match(text, /^[^*]+/)) take(RLENGTH)
+                            else take(1)
+                        }
+                        continue
+                    }
+                    return
+                }
             }
             {
                 source = $0
@@ -229,15 +308,18 @@ include_findings() {
                 while ((getline row < source) > 0) text = text row "\n"
                 close(source)
                 line = 1
-                while (match(text, /include[[:space:]]*![[:space:]]*/)) {
+                while (match(text, /include/)) {
                     start = RSTART
-                    size = RLENGTH
                     before = (start > 1) ? substr(text, start - 1, 1) : ""
                     take(start - 1)
                     at = line
-                    take(size)
+                    take(7)
                     # A longer name, such as `my_include!`, is another macro.
                     if (before ~ /[A-Za-z0-9_]/) continue
+                    skip_trivia()
+                    if (substr(text, 1, 1) != "!") continue
+                    take(1)
+                    skip_trivia()
                     lead = substr(text, 1, 1)
                     if (lead == "(" || lead == "[" || lead == "{") {
                         take(1)
@@ -248,9 +330,6 @@ include_findings() {
                         } else {
                             print "unreadable\t" at "\t" source
                         }
-                    } else if (substr(text, 1, 2) == "//" || substr(text, 1, 2) == "/*") {
-                        # rustc allows a comment between `include!` and its delimiter.
-                        print "unreadable\t" at "\t" source
                     }
                     # Anything else is the name in prose, or a comparison such as `include != other`.
                 }
@@ -303,6 +382,12 @@ while IFS=$'\t' read -r kind line source target; do
     if [[ "$target" == /* ]]; then
         printf '%s: include!("%s") is an absolute path, outside the crate directory %s\n' \
             "$source" "$target" "$crate_dir" >&2
+        status=1
+        continue
+    fi
+    if has_internal_parent "$target"; then
+        printf '%s: include!("%s") contains ".." after a path segment; the guard does not follow a parent climb across a symlink mount\n' \
+            "$source" "$target" >&2
         status=1
         continue
     fi
