@@ -40,6 +40,10 @@ local_environment="$(git rev-parse --local-env-vars)"
 for name in $local_environment; do
     unset "$name"
 done
+# Compiler, wrapper, and rustflags knobs from the caller must not decide what this check compiles.
+for name in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER; do
+    unset "$name"
+done
 
 STAGING="$(mktemp -d "${TMPDIR:-/tmp}/gateway-vendored-consumer.XXXXXX")"
 STAGING="$(cd "$STAGING" && pwd)"
@@ -217,10 +221,10 @@ fi
 
 # A path that climbs out of its crate can land on a file that this layout happens to hold: the
 # consumer's own manifest or lock, or another vendored crate. The check then succeeds on the wrong
-# file. rustc writes down every file it read, as it named it, so each name has to start in a
-# crate's vendored directory, or in the target directory, where the output of a build script
-# goes, and must not climb out of the one it starts in. A vendored directory holds no symlink,
-# so the name is enough.
+# file. rustc writes down every file it read, as it named it, so each name has to start in the
+# owner crate's vendored directory (bound by the crate root input), or in the target directory,
+# where the output of a build script goes, and must not step above the directory it starts in.
+# A vendored directory holds no symlink, so the name is enough.
 python3 - "$STAGING" "${left_out:-none}" <<'PY'
 import os
 import re
@@ -242,16 +246,33 @@ targets = spellings("target")
 
 
 def start_of(name):
-    """Returns (crate, directory) for a name that starts in a vendored crate, (None, directory)
-    for one that starts in the target directory, and (None, None) for any other."""
+    """Returns (crate, directory, relative_parts) for a name that starts in a vendored crate,
+    (None, directory, relative_parts) for one that starts in the target directory, and
+    (None, None, None) for any other."""
     for vendor in vendors:
         if name.startswith(vendor + os.sep):
-            crate = name[len(vendor) + 1:].split(os.sep)[0]
-            return crate, os.path.join(vendor, crate)
+            parts = name[len(vendor) + 1:].split(os.sep)
+            return parts[0], os.path.join(vendor, parts[0]), parts[1:]
     for target in targets:
         if name.startswith(target + os.sep):
-            return None, target
-    return None, None
+            parts = name[len(target) + 1:].split(os.sep)
+            return None, target, parts
+    return None, None, None
+
+
+def climbs_above(parts):
+    """True when walking these relative components steps above the directory they start in."""
+    depth = 0
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if depth == 0:
+                return True
+            depth -= 1
+        else:
+            depth += 1
+    return False
 
 
 checked = set()
@@ -269,13 +290,19 @@ for unit in Path(staging, "target").rglob("*.d"):
             break
     names = [name.replace("\\ ", " ") for name in re.split(r"(?<!\\) ", inputs) if name]
     starts = [(name, *start_of(name)) for name in names]
-    owners = [crate for _, crate, _ in starts if crate in crates]
-    if not owners:
+    if not starts:
+        continue
+    root_crate, _, _ = starts[0][1:]
+    if root_crate is None or root_crate not in crates:
         continue  # A third-party crate.
-    owner = owners[0]
+    owner = root_crate
     checked.add(owner)
-    for name, _, directory in starts:
-        if directory is None or not os.path.normpath(name).startswith(directory + os.sep):
+    for name, crate, directory, parts in starts:
+        if crate is None and directory is not None:
+            if climbs_above(parts):
+                strays.add((owner, name))
+            continue
+        if crate != owner or directory is None or climbs_above(parts):
             strays.add((owner, name))
 missing = sorted(set(crates) - checked)
 if missing:
